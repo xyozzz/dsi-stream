@@ -111,62 +111,122 @@ class Encoder:
 
 
 class Link:
-    """Loss, delay and bitrate tracking for the connected DSi."""
+    """Loss, delay and bitrate tracking for the connected DSi.
+
+    Sending faster than the Wi-Fi can carry doesn't lose packets at first, it
+    queues them, and the delay then ruins everything. So this watches the delay,
+    holds frames back while too much is on its way, and remembers the speed
+    that caused trouble so it doesn't rush back to it.
+    """
+    FLOOR = 1.5e6
+
     def __init__(self, top):
         self.top = top
         self.rate = min(5e6, top)      # bits per second
-        self.out = {}                  # seq -> time sent
-        self.good = self.bad = 0
-        self.rtts = []
-        self.t = time.monotonic()
+        self.out = {}                  # seq -> (time sent, size)
+        self.inflight = 0              # bytes on their way
+        self.good = self.bad = self.bytes = 0
+        self.rtts, self.lows = [], []  # recent round trips; lowest of each 2 s
+        self.t = self.low_t = self.cut_t = time.monotonic()
+        self.ceil, self.ceil_t = None, 0.0
         self.limited = False
+        self.loss = self.rtt = 0
 
-    def sent(self, seq): self.out[seq] = time.monotonic()
+    @property
+    def base(self):
+        """Round trip with nothing queued, in ms."""
+        return min(self.lows) if self.lows else 30
+
+    def sent(self, seq, size):
+        self.out[seq] = time.monotonic(), size
+        self.inflight += size
+        self.bytes += size
+
+    def full(self):
+        """True while about 90 ms of picture is still queued: wait, don't add to it."""
+        return self.inflight * 8 > self.rate * (min(self.base, 100) + 90) / 1000
 
     def feedback(self, ack, bits):
         """Returns the packets that were lost."""
         lost, now = [], time.monotonic()
-        for seq, t in list(self.out.items()):
+        late = max(0.6, (self.rtt + 300) / 1000)
+        for seq, (t, size) in list(self.out.items()):
             d = (ack - seq) & 0xFFFF
             if d == 0 or (d <= 64 and bits >> (d - 1) & 1):
                 self.good += 1
                 if d == 0:
                     self.rtts.append((now - t) * 1000)
-            elif d < 0x8000 or now - t > 0.4:
+            elif d < 0x8000 or now - t > late:
                 self.bad += 1
                 lost.append(seq)
             else:
                 continue
+            self.inflight -= size
             del self.out[seq]
         return lost
 
     def adapt(self):
-        """Every half second: back off on loss or queueing, else creep up."""
+        """Five times a second: ease off when packets queue up, else creep up."""
         now = time.monotonic()
-        if now - self.t < 0.5:
+        dt = now - self.t
+        if dt < 0.2:
             return None
         self.t = now
         n = self.good + self.bad
         loss = self.bad / n if n else 0
-        rtt = sorted(self.rtts)[len(self.rtts) // 2] if self.rtts else 0
-        # Lone losses are normal on Wi-Fi and get repaired, so only a real
-        # pile-up lowers the rate, and the way back up is quick.
-        if n >= 20 and (loss > 0.10 or rtt > 150):
-            self.rate = max(1.5e6, self.rate * 0.75)
-        elif self.limited and loss < 0.04:
-            self.rate = min(self.top, self.rate * 1.10)
-        self.good = self.bad = 0
+        if self.rtts:
+            self.rtt = sorted(self.rtts)[len(self.rtts) // 2]
+            low = min(self.rtts)
+            if not self.lows or now - self.low_t > 2:
+                self.lows, self.low_t = self.lows[-9:] + [low], now
+            else:
+                self.lows[-1] = min(self.lows[-1], low)
+        queue, speed = self.rtt - self.base if self.rtts else 0, self.bytes * 8 / dt
+        # Lone losses are normal on Wi-Fi and get repaired
+        jammed = queue > 70 or (n >= 10 and loss > 0.15)
+        if self.ceil and now - self.ceil_t > 20:
+            self.ceil = None
+        if jammed:
+            # Wait for one cut to take effect before the next, and leave the
+            # rate alone if we were barely sending: that's just a Wi-Fi hiccup
+            if now - self.cut_t > 0.6 and speed > self.rate * 0.3:
+                self.cut_t = self.ceil_t = now
+                self.ceil = min(self.rate, max(speed, self.rate * 0.8))
+                self.rate = max(self.FLOOR, self.ceil * 0.85)
+        elif self.limited and queue < 40 and loss < 0.05:
+            near = self.ceil and self.rate > self.ceil * 0.9
+            self.rate = min(self.top, self.rate * (1.005 if near else 1.05))
+        self.loss = loss
+        self.good = self.bad = self.bytes = 0
         self.rtts.clear()
         self.limited = False
-        return loss, int(rtt)
+        return loss, int(self.rtt)
+
+
+# Roblox mode is all keyboard and mouse: a gamepad button would make Roblox
+# switch input type and let go of held keys. "sl" and "sr" are SELECT + L or R.
+ROBLOX_KEYS = "up=w,left=a,down=s,right=d,b=space,x=e,a=f,y=r,l=q,r=click,sl=leftshift,sr=c,start=esc,select=tab"
+
+
+def roblox_keys(text):
+    """Parses --roblox-keys, on top of the defaults, into {button: key code}."""
+    from evdev import ecodes as e
+    keys = {}
+    for part in f"{ROBLOX_KEYS},{text}".lower().split(","):
+        if part:
+            name, _, key = part.strip().partition("=")
+            code = e.BTN_LEFT if key == "click" else e.ecodes.get("KEY_" + key.upper())
+            if code is None or name not in ROBLOX_KEYS.replace("=", ",").split(",")[::2]:
+                raise argparse.ArgumentTypeError(f"don't know '{part}'")
+            keys[name] = code
+    return keys
 
 
 class RobloxKeys:
     """Extra button rules for Roblox mode.
 
-    L/R are triggers, or bumpers while SELECT is held. Three quick STARTs or
-    SELECTs switch camera buttons on or off: Y and A then turn the camera and X
-    takes over Y's job. Fewer clicks reach the game once no third one comes.
+    L/R do something else while SELECT is held. Three quick STARTs or SELECTs
+    switch camera buttons on or off: Y and A then turn the camera. Fewer clicks reach the game once no third one comes.
     """
     CLICK_GAP, PULSE = 0.5, 0.06
 
@@ -176,17 +236,15 @@ class RobloxKeys:
 
     def reset(self):
         self.prev = 0
-        self.t = 0.0
         self.clicks = {START: 0, SELECT: 0}
         self.at = {START: 0.0, SELECT: 0.0}
         self.holding = False
         self.pulses = []      # (button, from, until)
 
     def step(self, k, now):
-        """Returns (buttons, trigger buttons, camera direction, seconds since last step)."""
+        """Returns (buttons, L/R pressed without SELECT, camera direction)."""
         down = k & ~self.prev
-        dt = min(0.05, now - self.t) if self.t else 0
-        self.prev, self.t = k, now
+        self.prev = k
         out, trig = k & ~(START | SELECT), 0
 
         for b in (START, SELECT):
@@ -216,12 +274,12 @@ class RobloxKeys:
         turn = 0
         if self.cam:
             turn = bool(k & A) - bool(k & Y)      # A is the right button, Y the left
-            out = out & ~(A | Y | X) | (Y if k & X else 0)
+            out &= ~(A | Y)
         self.pulses = [p for p in self.pulses if now < p[2]]
         for b, a, _ in self.pulses:
             if now >= a:
                 out |= b
-        return out, trig, turn, dt
+        return out, trig, turn
 
 
 class Pad:
@@ -241,16 +299,16 @@ class Pad:
         self.corner = UInput({e.EV_KEY: [e.BTN_LEFT], e.EV_ABS: [
             (e.ABS_X, AbsInfo(0, 0, 65535, 0, 0, 0)), (e.ABS_Y, AbsInfo(0, 0, 65535, 0, 0, 0))]},
             name="DSi Stream pointer")
-        # Roblox ignores a gamepad's stick while the mouse is in use, so Roblox
-        # mode walks and jumps with these keys instead
-        self.kb = UInput({e.EV_KEY: [e.KEY_W, e.KEY_A, e.KEY_S, e.KEY_D, e.KEY_SPACE]}, name="DSi Stream keyboard")
-        self.walk = {UP: e.KEY_W, LEFT: e.KEY_A, DOWN: e.KEY_S, RIGHT: e.KEY_D, B: e.KEY_SPACE}
-        self.walking = self.pad_was = 0
-        self.rewalk_at = None
+        rk = a.roblox_keys
+        self.kb = UInput({e.EV_KEY: sorted({c for c in rk.values() if c != e.BTN_LEFT})}, name="DSi Stream keyboard")
+        self.kb_plain = {UP: rk["up"], LEFT: rk["left"], DOWN: rk["down"], RIGHT: rk["right"], A: rk["a"], B: rk["b"],
+                         X: rk["x"], Y: rk["y"], L: rk["sl"], R: rk["sr"], START: rk["start"], SELECT: rk["select"]}
+        self.kb_lr = {L: rk["l"], R: rk["r"]}
+        self.kb_down = set()
         self.spot = None         # middle of the streamed screen, 0..1 of the desktop
         self.held, self.turn = False, 0
         self.lock, self.stopped = threading.Lock(), False
-        self.ticked, self.nudge, self.side, self.carry, self.pad_changed = 0.0, 0, 0, 0.0, False
+        self.ticked, self.side, self.carry = 0.0, 0, 0.0
         self.was_mode = 0
         self.roblox = RobloxKeys()
         # By position: the DSi's bottom button (B) is the Xbox bottom button (A)
@@ -274,39 +332,33 @@ class Pad:
             self.turn, self.glide = 0, [0.0, 0.0]
         trig = 0
         if mode == ROBLOX:
-            k, trig, self.turn, _ = self.roblox.step(k & 0xFFF, time.monotonic())
+            k, trig, self.turn = self.roblox.step(k & 0xFFF, time.monotonic())
             if not self.held:
+                self._buttons(0, 0, 0, 0, 0)   # let go of the gamepad, then leave it alone
                 self._grip()
-            walk = k
-            k = self._walk(k, trig)
-            self._mouse(touching, tx, ty, 0, True)
-            touching = 0
-        else:
-            self._keys(0)
-            self._mouse(mode and touching, tx, ty, mode and k & L, mode and k & R)
-            if mode:   # L and R click, and the stylus must not turn the camera
-                k, touching = k & ~(L | R), 0
-            if self.a.triggers:
-                trig, k = k & (L | R), k & ~(L | R)
+            down = {c for b, c in self.kb_plain.items() if k & b} | {c for b, c in self.kb_lr.items() if trig & b}
+            self._keys(down - {self.e.BTN_LEFT})
+            self._mouse(touching, tx, ty, self.e.BTN_LEFT in down, True)
+            return
+        self._keys(set())
+        self._mouse(mode and touching, tx, ty, mode and k & L, mode and k & R)
+        if mode:   # L and R click, and the stylus must not turn the camera
+            k, touching = k & ~(L | R), 0
+        if self.a.triggers:
+            trig, k = k & (L | R), k & ~(L | R)
+        self._buttons(k, trig, touching, tx, ty)
+
+    def _buttons(self, k, trig, touching, tx, ty):
         e, w = self.e, self.ui.write
         for bit, code in self.keys.items():
             w(e.EV_KEY, code, int(bool(k & bit)))
         w(e.EV_ABS, e.ABS_Z, 255 if trig & L else 0)
         w(e.EV_ABS, e.ABS_RZ, 255 if trig & R else 0)
         dx, dy = bool(k & RIGHT) - bool(k & LEFT), bool(k & DOWN) - bool(k & UP)
-        if mode == ROBLOX:
-            if self.pad_changed:
-                # This button makes Roblox read the gamepad for a moment. Move
-                # the stick in the same report so walking carries on, and vary
-                # it a little because an unchanged stick sends nothing.
-                self.nudge ^= 256
-                dx, dy = bool(walk & RIGHT) - bool(walk & LEFT), bool(walk & DOWN) - bool(walk & UP)
-                w(e.EV_ABS, e.ABS_X, dx * (32767 - self.nudge)); w(e.EV_ABS, e.ABS_Y, dy * (32767 - self.nudge))
-        else:
-            if self.a.dpad in ("hat", "both"):
-                w(e.EV_ABS, e.ABS_HAT0X, dx); w(e.EV_ABS, e.ABS_HAT0Y, dy)
-            if self.a.dpad in ("stick", "both"):
-                w(e.EV_ABS, e.ABS_X, dx * 32767); w(e.EV_ABS, e.ABS_Y, dy * 32767)
+        if self.a.dpad in ("hat", "both"):
+            w(e.EV_ABS, e.ABS_HAT0X, dx); w(e.EV_ABS, e.ABS_HAT0Y, dy)
+        if self.a.dpad in ("stick", "both"):
+            w(e.EV_ABS, e.ABS_X, dx * 32767); w(e.EV_ABS, e.ABS_Y, dy * 32767)
         if self.a.touch == "stick":
             # Virtual right stick, centred where the stylus landed
             self.origin = (self.origin or (tx, ty)) if touching else None
@@ -318,26 +370,12 @@ class Pad:
             w(e.EV_ABS, e.ABS_RX, int(dx * m)); w(e.EV_ABS, e.ABS_RY, int(dy * m))
         self.ui.syn()
 
-    def _keys(self, k):
-        for bit, code in self.walk.items():
-            if (k ^ self.walking) & bit:
-                self.kb.write(self.e.EV_KEY, code, int(bool(k & bit)))
-        if k != self.walking:
+    def _keys(self, down):
+        for c in self.kb_down ^ down:
+            self.kb.write(self.e.EV_KEY, c, int(c in down))
+        if down != self.kb_down:
             self.kb.syn()
-        self.walking = k
-
-    def _walk(self, k, trig):
-        """Turns the D-pad and B into WASD and Space. Returns the remaining buttons."""
-        now = time.monotonic()
-        want = k & (UP | DOWN | LEFT | RIGHT | B)
-        k &= ~want
-        self.pad_changed = (k, trig) != self.pad_was
-        self._keys(want)
-        # A gamepad button makes Roblox forget held keys, so tick() presses
-        # them again a moment later
-        if self.pad_changed:
-            self.pad_was, self.rewalk_at = (k, trig), now + 0.03
-        return k
+        self.kb_down = down
 
     def run(self):
         """Moves the mouse at a steady rate, however unevenly packets arrive."""
@@ -352,13 +390,6 @@ class Pad:
             if not self.was_mode:
                 return
             e, m = self.e, self.mouse
-            if self.rewalk_at and now >= self.rewalk_at:
-                self.rewalk_at, held = None, self.walking
-                # The keys take over again, so the stick has to let go first
-                self.ui.write(e.EV_ABS, e.ABS_X, 0); self.ui.write(e.EV_ABS, e.ABS_Y, 0)
-                self.ui.syn()
-                self._keys(held & B)
-                self._keys(held)
             # Ease each touch movement out over a few ticks, so it doesn't jerk
             ease = 1 - math.exp(-dt / 0.02)
             step = [0, 0]
@@ -414,7 +445,7 @@ class Pad:
             if now - self.down_at < 0.25 and self.moved < 6:  # a tap is a click
                 m.write(e.EV_KEY, e.BTN_LEFT, 1); m.syn()
                 time.sleep(0.02)
-                m.write(e.EV_KEY, e.BTN_LEFT, 0)
+                m.write(e.EV_KEY, e.BTN_LEFT, int(bool(left)))
         m.syn()
 
     def release(self):
@@ -610,6 +641,8 @@ def main():
     p.add_argument("--video", choices=["top", "bottom"], default="top", help="DSi screen for the picture (goes in dsistream.cfg)")
     p.add_argument("--port", type=int, default=5858)
     p.add_argument("--host", help="this PC's address, if the guess is wrong")
+    p.add_argument("--roblox-keys", type=roblox_keys, default="", metavar="LIST",
+                   help=f"change Roblox mode's keys, for example x=g,l=1. Defaults: {ROBLOX_KEYS}")
     p.add_argument("--no-pin", dest="pin", action="store_false", help="don't hold the pointer still in Roblox mode")
     p.add_argument("--sd", default=os.path.join(HERE, "..", "sdcard"), help="folder to put dsistream.cfg in")
     p.add_argument("--build", action="store_true", help="only compile the encoder")
@@ -708,7 +741,7 @@ def main():
                 fps = a.fps or min(60, want[0]) or (60 if full else 30)
                 img, to = cap.img, peer
                 pk = []
-                if live and img:
+                if live and img and not link.full():
                     budget = int(link.rate / 8 / fps)
                     if time.monotonic() - sent_at > 0.4:
                         enc.refresh()
@@ -726,7 +759,7 @@ def main():
                 if wait > 0:
                     time.sleep(wait)
                 with lock:
-                    link.sent(struct.unpack_from("<H", q, 2)[0])
+                    link.sent(struct.unpack_from("<H", q, 2)[0], len(q))
                 try:
                     sock.sendto(q, to)
                 except OSError:

@@ -37,9 +37,21 @@ START+SELECT changes what the touch screen does:
 |---|---|---|
 | Touchscreen | Right stick | Xbox controller, D-pad is the left stick |
 | Mouse | Moves the mouse, tap to click | L and R are left and right click |
-| Roblox | Turns the camera; the pointer stays in the middle | D-pad is WASD, B is Space, L/R are LT/RT (LB/RB while holding SELECT) |
+| Roblox | Turns the camera; the pointer stays in the middle | Keyboard and mouse only, see below |
 
-In Roblox mode, press START or SELECT three times to turn camera buttons on or off: Y and A turn the camera, and X does Y's job.
+Roblox mode uses these keys:
+
+| DSi | PC | DSi | PC |
+|---|---|---|---|
+| D-pad | WASD | L | Q |
+| B | Space | R | Left click |
+| X | E | SELECT + L | Left Shift |
+| A | F | SELECT + R | C |
+| Y | R | START / SELECT | Esc / Tab |
+
+To change them, start the server with, for example, `--roblox-keys x=g,l=1`.
+
+In Roblox mode, press START or SELECT three times to turn camera buttons on or off: Y and A then turn the camera.
 
 L+R+START+SELECT exits. `python3 server/dsistream.py --help` lists the options.
 

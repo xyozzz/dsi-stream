@@ -12,7 +12,7 @@ class Fake:
     def syn(self): pass
 evdev.UInput = Fake
 clock = [100.0]; d.time = types.SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None); said = []; d.notify = said.append
-p = d.Pad(types.SimpleNamespace(labels=False, triggers=False, touch="stick", dpad="stick", mouse_speed=8, cam_speed=900, stick_range=26, pin=True))
+p = d.Pad(types.SimpleNamespace(labels=False, triggers=False, touch="stick", dpad="stick", mouse_speed=8, cam_speed=900, stick_range=26, pin=True, roblox_keys=d.roblox_keys("")))
 pad, m = p.ui, p.mouse
 raw = p.update
 def update(k, touching, tx, ty):
@@ -42,54 +42,61 @@ p.update(Z, 0, 0, 0); assert right() and p.corner.s[E.EV_ABS, E.ABS_X] in (32766
 p.update(Z, 1, 100, 100)
 for _ in range(12): p.update(Z, 1, 110, 100)
 assert right() and m.rel == [80, 0] and ab(E.ABS_RX) == 0
-p.update(Z | d.RIGHT, 0, 0, 0); assert right() and ab(E.ABS_X) == 0 and p.kb.s[E.EV_KEY, E.KEY_D]
+p.update(Z | d.RIGHT, 0, 0, 0); assert right() and p.kb.s[E.EV_KEY, E.KEY_D]
 p.update(0, 0, 0, 0); assert not right()
 p.update(Z, 0, 0, 0); p.release(); assert not right()
 
-# Roblox buttons
+# Roblox buttons: keyboard and mouse only, never the gamepad
+K = lambda: sorted(E.KEY[c][4:] for (tp, c), v in p.kb.s.items() if v)
+left = lambda: m.s[E.EV_KEY, E.BTN_LEFT]
+pw, touched = pad.write, []
 seen = {}
-def run(k, n, **kw):
+def run(k, n):
     seen.clear()
     for _ in range(n):
         p.update(Z | k, 0, 0, 0)
-        for c in (E.BTN_SELECT, E.BTN_START, E.BTN_TL, E.BTN_TR):
-            if key(c) and not run.was.get(c): seen[c] = seen.get(c, 0) + 1
-            run.was[c] = key(c)
-run.was = {}
+        for c in K():
+            if c not in run.was: seen[c] = seen.get(c, 0) + 1
+        run.was = K()
+run.was = []
 def join(*steps):
     tot = {}
     for k, n in steps:
         run(k, n)
         for c, v in seen.items(): tot[c] = tot.get(c, 0) + v
     return tot
+p.update(d.B | d.UP, 0, 0, 0); assert key(E.BTN_A)
+run(d.B | d.UP, 1); assert not key(E.BTN_A) and ab(E.ABS_Y) == 0 and K() == ["SPACE", "W"]   # gamepad let go on entry
+pad.write = lambda *x: touched.append(x)
 run(0, 5)
-run(d.L, 3); assert ab(E.ABS_Z) == 255 and ab(E.ABS_RZ) == 0 and not key(E.BTN_TL)
-run(d.R, 3); assert ab(E.ABS_RZ) == 255 and ab(E.ABS_Z) == 0
-t = join((d.SELECT, 8), (d.SELECT | d.L, 3)); assert t == {E.BTN_TL: 1} and ab(E.ABS_Z) == 0
-t = join((d.SELECT | d.R, 3), (0, 40)); assert t == {E.BTN_TR: 1}                       # no Back afterwards
-assert join((d.SELECT, 5), (0, 40)) == {E.BTN_SELECT: 1}
-assert join((d.START, 5), (0, 60)) == {E.BTN_START: 1}
-assert join((d.START, 5), (0, 5), (d.START, 5), (0, 60)) == {E.BTN_START: 2}
-run(d.START, 40); assert key(E.BTN_START); run(0, 30); assert not key(E.BTN_START)      # holding works
-run(d.Y, 3); assert key(E.BTN_X)                                                        # off by default
+for btn, name in ((d.X, "E"), (d.A, "F"), (d.Y, "R"), (d.L, "Q"), (d.B, "SPACE"), (d.LEFT, "A"), (d.DOWN, "S"), (d.RIGHT, "D")):
+    run(btn, 3); assert K() == [name], (name, K())
+run(d.R, 3); assert left() and K() == []
+run(0, 3); assert not left()
+assert join((d.SELECT, 8), (d.SELECT | d.L | d.UP, 3)) == {"LEFTSHIFT": 1, "W": 1} and K() == ["LEFTSHIFT", "W"]
+assert join((d.SELECT | d.R, 3), (0, 40)) == {"C": 1}                                   # no Tab afterwards
+assert join((d.SELECT, 5), (0, 40)) == {"TAB": 1}
+assert join((d.START, 5), (0, 60)) == {"ESC": 1}
+assert join((d.START, 5), (0, 5), (d.START, 5), (0, 60)) == {"ESC": 2}
+run(d.START, 40); assert K() == ["ESC"]; run(0, 30); assert K() == []                   # holding works
 triple = [(d.START, 5), (0, 5)] * 3 + [(0, 60)]
 assert join(*triple) == {} and p.roblox.cam
-m.rel[:] = [0, 0]; run(d.A, 60); assert 880 <= m.rel[0] <= 901 and not key(E.BTN_B) and right()
-m.rel[:] = [0, 0]; run(d.Y, 60); assert -901 <= m.rel[0] <= -880 and not key(E.BTN_X)
-run(d.X, 3); assert key(E.BTN_X) and not key(E.BTN_Y)
-run(d.B, 3); assert p.kb.s[E.EV_KEY, E.KEY_SPACE] and not key(E.BTN_A)
+m.rel[:] = [0, 0]; run(d.A, 60); assert 880 <= m.rel[0] <= 901 and K() == [] and right()
+m.rel[:] = [0, 0]; run(d.Y, 60); assert -901 <= m.rel[0] <= -880 and K() == []
+run(d.X, 3); assert K() == ["E"]
 assert join(*[(d.SELECT, 7), (0, 18)] * 3, (0, 60)) == {} and not p.roblox.cam         # slow triple, on SELECT
 assert said == ["Camera buttons ON", "Camera buttons OFF"]
-# walking survives a button press: the stick covers the moment the keys restart
-W = lambda: p.kb.s[E.EV_KEY, E.KEY_W]
-run(d.UP, 20); assert W() and ab(E.ABS_Y) == 0
-raw(Z | d.UP | d.R, 0, 0, 0); assert W() and ab(E.ABS_RZ) == 255 and ab(E.ABS_Y) < -32000
-taps = []; kw = p.kb.write; p.kb.write = lambda *x: (taps.append(x[2]), kw(*x))
-run(d.UP | d.R, 20); assert W() and ab(E.ABS_Y) == 0 and taps == [0, 1]                 # restarted exactly once
-p.kb.write = kw
-run(d.UP, 1); run(0, 10); assert not W() and ab(E.ABS_Y) == 0                           # never keeps walking
-run(d.UP, 20); p.update(d.UP, 0, 0, 0); assert not W() and ab(E.ABS_Y) == -32767        # back to the stick outside Roblox mode
+# other buttons never interrupt walking
+run(d.UP, 5); ups, kw = [], p.kb.write; p.kb.write = lambda *x: (ups.append(x[1:]) if x[1] == E.KEY_W else None, kw(*x))
+for b in (d.R, d.X, d.L, d.A, d.B, 0): run(d.UP | b, 5); assert "W" in K()
+assert ups == []; p.kb.write = kw
+assert touched == []; pad.write = pw                                                    # the gamepad stayed silent
+p.update(d.UP, 0, 0, 0); assert K() == [] and ab(E.ABS_Y) == -32767                     # back to the stick outside Roblox mode
 p.update(0, 0, 0, 0)
+assert d.roblox_keys("x=g,l=1")["x"] == E.KEY_G and d.roblox_keys("")["sl"] == E.KEY_LEFTSHIFT
+for wrong in ("x=nope", "zz=e"):
+    try: d.roblox_keys(wrong); raise SystemExit("accepted " + wrong)
+    except d.argparse.ArgumentTypeError: pass
 # the pointer returns to the middle after every movement, and right click never lets go
 order, mw, cw = [], m.write, p.corner.write
 def mouse(*x):
@@ -107,6 +114,6 @@ assert len(moves) > 100 and set(moves) == {"move"} and set(spots) == {32766, 327
 assert all(a != b for a, b in zip(spots, spots[1:]))                                    # the kernel drops repeats
 m.write, p.corner.write = mw, cw
 p.update(0, 0, 0, 0)
-run(d.L, 2); p.update(0, 0, 0, 0); assert ab(E.ABS_Z) == 0 and not right()
+run(d.L, 2); p.update(0, 0, 0, 0); assert K() == [] and not right()
 p.update(d.L, 0, 0, 0); assert key(E.BTN_TL) and ab(E.ABS_Z) == 0; p.release()
 print("pad and mouse OK")

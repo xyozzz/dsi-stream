@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Stands in for the DSi: same protocol and decoder, with simulated loss and a
 capped link (packets beyond an 8-deep queue drop). Saves the final picture."""
-import argparse, ctypes, os, random, socket, struct, time
+import argparse, collections, ctypes, os, random, socket, struct, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
 p.add_argument("--loss", type=float, default=0); p.add_argument("--mbit", type=float, default=100)
 p.add_argument("--stale", action="store_true", help="act as if already streaming from an earlier server run")
 p.add_argument("--fps", type=int, default=0); p.add_argument("--sound", type=int, default=0)
 p.add_argument("--host", default="127.0.0.1"); p.add_argument("--sd", default=os.path.join(HERE, "../sdcard"))
+p.add_argument("--queue", type=float, default=0, help="let up to this many ms queue up, as real Wi-Fi does")
+p.add_argument("--wobble", type=float, default=0, help="slow the link by this fraction every other 4 s")
 p.add_argument("--badkey", action="store_true"); p.add_argument("--replay", action="store_true", help="after 2 s, keep resending one old packet")
 p.add_argument("--secs", type=float, default=8); p.add_argument("--save"); p.add_argument("--port", type=int, default=5858)
 a = p.parse_args()
@@ -17,6 +19,7 @@ fb = (ctypes.c_uint16 * (256 * 192))()
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.connect((a.host, a.port)); s.settimeout(0.002)
 key = bytes(16) if a.badkey else bytes.fromhex(cfg["key"])
 lib.siphash.argtypes, lib.siphash.restype = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32], ctypes.c_uint64
+line = collections.deque()
 nonce, count, old = bytes(8), 0, None
 def signed(data):
     return data + struct.pack("<Q", lib.siphash(key, nonce + data, 8 + len(data)))
@@ -32,12 +35,17 @@ while (now := time.monotonic()) - t0 < a.secs:
     if now - mark >= 1:
         fps = frames; print(f"{fps} fps, {nbytes * 8 / 1e6:.2f} Mbit/s, lost {lost}/{lost + got}")
         frames = lost = got = nbytes = 0; mark = now
-    try: d = s.recv(2000)
-    except (TimeoutError, ConnectionRefusedError): continue
-    now = time.monotonic()
-    free_at = max(free_at, now)
-    if random.random() < a.loss or free_at - now > 8 * 1400 * 8 / a.mbit / 1e6: continue
-    free_at += len(d) * 8 / a.mbit / 1e6
+    if not (line and line[0][0] <= now):
+        try: d = s.recv(2000)
+        except (TimeoutError, ConnectionRefusedError): continue
+        now = time.monotonic()
+        mbit = a.mbit * (1 - a.wobble * (int((now - t0) / 4) & 1))
+        free_at = max(free_at, now)
+        if random.random() < a.loss or free_at - now > (a.queue / 1000 or 8 * 1400 * 8 / mbit / 1e6): continue
+        free_at += len(d) * 8 / mbit / 1e6
+        line.append((free_at if a.queue else now, d))
+        continue
+    d = line.popleft()[1]
     if len(d) == 20 and d[:2] == b"DH":
         if struct.unpack("<Q", d[12:])[0] == lib.siphash(key, d[:12], 12): nonce = d[4:12]
         continue
