@@ -1,0 +1,8 @@
+# Made on your own PC. The .cfg holds your private key: never commit it.
+*.cfg
+*.opt
+*.log
+server/libcodec.so*
+__pycache__/
+client/build/
+client/dsistream.nds

@@ -1,0 +1,147 @@
+diff --git a/source/arm7/twl/ath/wmi.twl.c b/source/arm7/twl/ath/wmi.twl.c
+index b6b8abf..9d1bb8d 100644
+--- a/source/arm7/twl/ath/wmi.twl.c
++++ b/source/arm7/twl/ath/wmi.twl.c
+@@ -43,6 +43,10 @@ static bool ap_connecting;
+ static bool has_sent_hs2;
+ static bool has_sent_hs4;
+ 
++// The pairwise key must only be installed once per handshake. Installing it
++// again resets the packet number, and the AP then drops all we send as replays.
++static bool ptk_installed;
++
+ static u8 device_ap_nonce[32];
+ static u8 device_nonce[32];
+ static u8 device_ap_mic[16];
+@@ -968,7 +972,11 @@ static void wmi_post_handshake(const u8 *tk, const gtk_keyinfo *gtk_info, const
+ 
+     if (WifiData->curAp.security_type == AP_SECURITY_WPA2)
+     {
+-        wmi_add_cipher_key(0, 0, tk, NULL);
++        if (tk && !ptk_installed)
++        {
++            wmi_add_cipher_key(0, 0, tk, NULL);
++            ptk_installed = true;
++        }
+ 
+         wmi_add_cipher_key(gtk_info->keyidx, 1, gtk_info->key, rsc);
+         WLOG_PRINTF("T: Added GTK 0x%x\n", gtk_info->keyidx);
+@@ -1049,6 +1057,7 @@ static void data_send_wpa_handshake2(const u8 *dst_bssid, const u8 *src_bssid, u
+ 
+     wpa_calc_ptk(src_bssid, dst_bssid, device_nonce, device_ap_nonce,
+                  (const void *)WifiData->curApSecurity.pmk, &device_ptk);
++    ptk_installed = false; // This is a new key
+ 
+     wpa_calc_mic(device_ptk.kck, (u8*)&data_hdr.version, auth_len + 4, mic_out);
+     memcpy(data_hdr.wpa_key_mic, mic_out, 16);
+@@ -1242,7 +1251,7 @@ void data_handle_auth(u8 *pkt_data, u32 len, const u8* dev_bssid, const u8 *ap_b
+         // Send our OK before we actually load keys
+         data_send_wpa_gtkrenew(ap_bssid_, dev_bssid, replay);
+ 
+-        // Decrypt GTK and send AR6014 our generated encryption keys
++        // Only the group key changes: ptk_installed skips the other one
+         wpa_decrypt_gtk(device_ptk.kek, auth_hdr->body, keydata_len, &device_gtk_keyinfo);
+         wmi_post_handshake(device_ptk.tk, &device_gtk_keyinfo, auth_hdr->wpa_rsc);
+     }
+diff --git a/source/arm7/twl/card.h b/source/arm7/twl/card.h
+index 67ebf31..233a160 100644
+--- a/source/arm7/twl/card.h
++++ b/source/arm7/twl/card.h
+@@ -71,6 +71,7 @@ u32 wifi_card_host_interest_addr(void);
+ void wifi_card_init(void);
+ void wifi_card_deinit(void);
+ bool wifi_card_initted(void);
++void wifi_card_poll(void);
+ 
+ int wifi_card_device_init(void);
+ 
+diff --git a/source/arm7/twl/card.twl.c b/source/arm7/twl/card.twl.c
+index c38bedc..2850d64 100644
+--- a/source/arm7/twl/card.twl.c
++++ b/source/arm7/twl/card.twl.c
+@@ -23,6 +23,7 @@
+ #include "arm7/twl/ath/htc.h"
+ #include "arm7/twl/ath/mbox.h"
+ #include "arm7/twl/ieee/wpa.h"
++#include "arm7/ipc.h"
+ #include "common/random.h"
+ 
+ static wifi_card_ctx wlan_ctx = {0};
+@@ -232,9 +233,11 @@ static int wifi_card_write_func1_block(u32 addr, void* buf, u32 len)
+ 
+     if (!wifi_ndma_wait())
+     {
+-        WLOG_PUTS("T: NDMA t/o, fallbck to nrml wr\n");
++        // Don't switch to bytewise writes for good: on hardware this is a
++        // temporary jam, and they are far too slow to recover with.
++        WLOG_PUTS("T: NDMA t/o\n");
+         WLOG_FLUSH();
+-        wlan_ctx.is_melonds = true;
++        WifiData->stats[WSTAT_HW_1B1]++;
+     }
+     wifi_sdio_stop();
+ 
+@@ -1088,6 +1091,19 @@ static void wifi_card_process_pkts(void)
+     while (wifi_card_mbox0_readpkt());
+ }
+ 
++// The card interrupt is edge triggered. If a packet arrives while the handler
++// is finishing, the line never drops, no new edge comes, and the card stays
++// stuck with a full mailbox. Calling this regularly gets it going again.
++// It must be called with interrupts disabled.
++void wifi_card_poll(void)
++{
++    if (!(wifi_card_read_func1_u8(F1_HOST_INT_STATUS) & 1))
++        return;
++
++    WifiData->stats[WSTAT_HW_1B0]++; // Only used by the NTR driver otherwise
++    wifi_card_process_pkts();
++}
++
+ static void wifi_card_irq(void)
+ {
+     Wifi_RandomAddEntropy(REG_VCOUNT);
+diff --git a/source/arm7/twl/update.twl.c b/source/arm7/twl/update.twl.c
+index ca720cf..9967850 100644
+--- a/source/arm7/twl/update.twl.c
++++ b/source/arm7/twl/update.twl.c
+@@ -196,7 +196,9 @@ void Wifi_TWL_Update(void)
+             break;
+     }
+ 
+-    // TODO: Check if there are RX packets left to send to the ARM9?
++    // Collect packets whose interrupt was missed, before sending any
++    if (wifi_card_initted())
++        wifi_card_poll();
+ 
+     // Check if we need to transfer anything
+     Wifi_TWL_TxArm9QueueFlush();
+diff --git a/source/arm9/lwip/include/lwipopts.h b/source/arm9/lwip/include/lwipopts.h
+index b939a4b..63492d5 100644
+--- a/source/arm9/lwip/include/lwipopts.h
++++ b/source/arm9/lwip/include/lwipopts.h
+@@ -164,9 +164,9 @@ void sys_check_core_locking(void);
+ #define TCPIP_THREAD_PRIO           5
+ 
+ // Sizes of all mailboxes
+-#define TCPIP_MBOX_SIZE             10
++#define TCPIP_MBOX_SIZE             48
+ #define DEFAULT_RAW_RECVMBOX_SIZE   10
+-#define DEFAULT_UDP_RECVMBOX_SIZE   10
++#define DEFAULT_UDP_RECVMBOX_SIZE   48
+ #define DEFAULT_TCP_RECVMBOX_SIZE   10
+ #define DEFAULT_ACCEPTMBOX_SIZE     10
+ 
+diff --git a/source/common/wifi_shared.h b/source/common/wifi_shared.h
+index af95412..c94d123 100644
+--- a/source/common/wifi_shared.h
++++ b/source/common/wifi_shared.h
+@@ -13,7 +13,7 @@
+ #include <dswifi_common.h>
+ 
+ // Space reserved for incoming and outgoing packets
+-#define WIFI_RXBUFFER_SIZE  (1024 * 12)
++#define WIFI_RXBUFFER_SIZE  (1024 * 64)
+ #define WIFI_TXBUFFER_SIZE  (1024 * 24)
+ 
+ // Value written in RX/TX buffers to restart the pointer to the beginning
