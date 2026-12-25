@@ -1,12 +1,9 @@
-
-
-https://github.com/user-attachments/assets/17d90092-7007-40df-9354-ed4a66e738b2
-
 # dsi-stream
 
 DSi Homebrew app that allows you to remotely stream and play games from your pc to your ds.
 
 <a href="docs/demo.mp4"><img src="docs/dsi-stream.jpg" alt="DSi Stream running a game, with stream stats on the bottom screen" width="600"></a>
+https://github.com/user-attachments/assets/17d90092-7007-40df-9354-ed4a66e738b2
 
 The picture and sound come over Wi-Fi at up to 60 fps, and the DSi acts as an Xbox controller and mouse on the PC.
 
