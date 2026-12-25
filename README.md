@@ -2,6 +2,10 @@
 
 DSi Homebrew app that allows you to remotely stream and play games from your pc to your ds.
 
+<a href="docs/demo.mp4"><img src="docs/dsi-stream.jpg" alt="DSi Stream running a game, with stream stats on the bottom screen" width="600"></a>
+
+[Watch the demo video](docs/demo.mp4)
+
 The picture and sound come over Wi-Fi at up to 60 fps, and the DSi acts as an Xbox controller and mouse on the PC.
 
 You need a DSi that can run homebrew in DSi mode (for example with TWiLight Menu++), and a Linux PC on the same home network.
