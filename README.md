@@ -8,6 +8,8 @@ https://github.com/user-attachments/assets/17d90092-7007-40df-9354-ed4a66e738b2
 
 The picture and sound come over Wi-Fi at up to 60 fps, and the DSi acts as an Xbox controller and mouse on the PC.
 
+**[Download the latest version](https://github.com/xyozzz/dsi-stream/releases/latest)**
+
 You need a DSi that can run homebrew in DSi mode (for example with TWiLight Menu++), and a Linux PC on the same home network.
 
 ## Setup
