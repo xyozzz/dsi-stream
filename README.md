@@ -59,7 +59,7 @@ To change them, start the server with, for example, `--roblox-keys x=g,l=1`.
 
 In Roblox mode, press START or SELECT three times to turn camera buttons on or off: Y and A then turn the camera.
 
-L+R+START+SELECT exits. `python3 server/dsistream.py --help` lists the options.
+The power button or L+R+START+SELECT closes the app. `python3 server/dsistream.py --help` lists the options.
 
 ## Security
 

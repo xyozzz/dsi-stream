@@ -16,6 +16,7 @@
 #include <dswifi9.h>
 #include "proto.h"
 #include "audio.h"
+#include "quit.h"
 
 #define EXIT_COMBO (KEY_L | KEY_R | KEY_START | KEY_SELECT)
 
@@ -45,16 +46,36 @@ static void on_vblank(void)
     }
 }
 
+static bool wifi_on;
+
+// Back to TWiLight Menu++, with everything switched off first
+static void leave(void)
+{
+    static bool leaving;
+    if (leaving) return;
+    leaving = true;
+    audio_silence();
+    if (wifi_on) {
+        Wifi_DisconnectAP();
+        Wifi_DisableWifi();
+        for (int i = 0; i < 30; i++) cothread_yield_irq(IRQ_VBLANK);   // it takes a moment to let go
+    }
+    exit(0);
+}
+
 static void wait_frames(int n)
 {
-    while (n--) cothread_yield_irq(IRQ_VBLANK);
+    while (n--) {
+        cothread_yield_irq(IRQ_VBLANK);
+        if (quit_asked) leave();
+    }
 }
 
 static void fail(const char *msg)
 {
     printf("\n%s\n\nPress START to exit.\n", msg);
     do { wait_frames(1); scanKeys(); } while (!(keysHeld() & KEY_START));
-    exit(0);
+    leave();
 }
 
 static bool load_config(void)
@@ -136,7 +157,7 @@ static void connect_wifi(void)
         for (int t = 0; t < 60 * 30; t++) {
             wait_frames(1);
             scanKeys();
-            if (keysHeld() & KEY_START) exit(0);
+            if (keysHeld() & KEY_START) leave();
             int s = Wifi_AssocStatus();
             if (s != last) { printf("  %s\n", ASSOCSTATUS_STRINGS[s]); last = s; }
             if (s == ASSOCSTATUS_ASSOCIATED) return;
@@ -234,6 +255,7 @@ int main(int argc, char **argv)
     consoleInit(&con, 0, BgType_Text4bpp, BgSize_T_256x256, 31, 0, false, true);
     irqSet(IRQ_VBLANK, on_vblank);
     irqEnable(IRQ_VBLANK);
+    quit_init();
 
     printf("DSi Stream\n\n");
     if (!isDSiMode())
@@ -243,6 +265,7 @@ int main(int argc, char **argv)
     if (!have_key) fail("dsistream.cfg is out of date.\nCopy the new one from the PC.");
     start_menu();
     if (!Wifi_InitDefault(INIT_ONLY | WIFI_ATTEMPT_DSI_MODE)) fail("Wi-Fi failed to start.");
+    wifi_on = true;
     connect_wifi();
 
     if (cfg_bottom) lcdMainOnBottom(); else lcdMainOnTop();
@@ -263,6 +286,7 @@ int main(int argc, char **argv)
     bool want_present = false, dirty = false;
 
     for (;;) {
+        if (quit_asked) break;
         int n = recv(s, pkt, sizeof pkt, 0);
         if (n == (int)sizeof(AudPkt) && *(const uint16_t *)pkt == AUD_MAGIC) {
             audio_packet((const AudPkt *)pkt);
@@ -375,6 +399,5 @@ int main(int argc, char **argv)
         cothread_yield();  // lets the Wi-Fi threads run after every packet
     }
     close(s);
-    Wifi_DisconnectAP();
-    return 0;
+    leave();
 }
